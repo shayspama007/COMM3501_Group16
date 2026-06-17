@@ -1,0 +1,215 @@
+# =============================================================
+# COMM3501 A3 Group Project — Milestone 2: Descriptive Analysis
+# & Visualisation
+# Builds on 01_data_cleaning.R / A3_Dataset_2023_cleaned.csv
+# =============================================================
+
+library(tidyverse)
+library(scales)
+
+# -------------------------------------------------------------
+# 1. LOAD CLEANED DATA
+# -------------------------------------------------------------
+data <- read_csv("A3_Dataset_2023_cleaned.csv")
+
+# Date survives the CSV round-trip as plain text, not a Date object --
+# re-parse it here before any time-based plotting.
+data <- data %>% mutate(Date = as_date(Date))
+
+glimpse(data)
+
+# A consistent theme for all plots in this script
+theme_set(theme_minimal(base_size = 12))
+
+# -------------------------------------------------------------
+# 2. SUMMARY STATISTICS — NUMERIC FIELDS
+# -------------------------------------------------------------
+# Use AnnualIncome_capped (outlier-capped) rather than the raw column for
+# any summary or plot involving income, per the cleaning decisions in
+# 01_data_cleaning.R.
+numeric_summary <- data %>%
+  summarise(
+    n               = n(),
+    age_mean        = mean(AgeNext), age_median = median(AgeNext),
+    income_mean     = mean(AnnualIncome_capped), income_median = median(AnnualIncome_capped),
+    premium_mean    = mean(Premium), premium_median = median(Premium)
+  )
+print(numeric_summary)
+
+# -------------------------------------------------------------
+# 3. SUMMARY STATISTICS — PRODUCT RECOMMENDATION RATES
+# -------------------------------------------------------------
+product_rates <- data %>%
+  summarise(
+    Life   = mean(Life),
+    TPD    = mean(TPD),
+    Trauma = mean(Trauma),
+    IP     = mean(IP)
+  ) %>%
+  pivot_longer(everything(), names_to = "Product", values_to = "RecommendationRate")
+print(product_rates)
+
+# -------------------------------------------------------------
+# 4. VISUAL 1 — Recommendation rate by product
+# -------------------------------------------------------------
+p1 <- product_rates %>%
+  ggplot(aes(x = fct_reorder(Product, RecommendationRate), y = RecommendationRate)) +
+  geom_col(fill = "#2C5F8A") +
+  geom_text(aes(label = percent(RecommendationRate, accuracy = 1)), hjust = -0.15) +
+  coord_flip() +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Recommendation Rate by Product",
+       subtitle = "Share of records where the product was recommended",
+       x = NULL, y = "Recommendation rate")
+p1
+ggsave("plot_01_recommendation_rate_by_product.png", p1, width = 8, height = 5)
+
+# -------------------------------------------------------------
+# 5. VISUAL 2 — Life recommendation rate by age group
+# -------------------------------------------------------------
+# An overlaid histogram of age split by Life recommendation was tried
+# first, but with ~71% of records "Recommended", the two groups are on
+# very different count scales and visually overlap almost entirely --
+# the chart just shows two similarly-shaped distributions stacked on
+# top of each other, which doesn't answer the actual question (does age
+# relate to whether Life gets recommended?).
+#
+# Instead we plot the recommendation RATE per age band, which directly
+# answers that question. The youngest (<25) and oldest (65+) bands have
+# far fewer records than the 30-60 core, so those are merged into wider
+# bins rather than left at a 5-year resolution -- at 5-year resolution
+# the extreme tails have under 20 records each and produce meaningless
+# 100% bars. Sample size (n) is labelled on every bar so the audience
+# can judge how much weight each rate deserves.
+age_breaks  <- c(10, 25, 30, 35, 40, 45, 50, 55, 60, 65, 80)
+age_labels  <- c("<25","25-30","30-35","35-40","40-45",
+                 "45-50","50-55","55-60","60-65","65+")
+
+age_rate <- data %>%
+  mutate(AgeGroup = cut(AgeNext, breaks = age_breaks, labels = age_labels,
+                        right = FALSE)) %>%
+  group_by(AgeGroup) %>%
+  summarise(rate = mean(Life), n = n())
+
+p2 <- age_rate %>%
+  ggplot(aes(x = AgeGroup, y = rate)) +
+  geom_col(fill = "#2C5F8A") +
+  geom_text(aes(label = paste0(percent(rate, accuracy = 1), "\n(n=", comma(n), ")")),
+            vjust = -0.2, size = 3) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.05)) +
+  labs(title = "Life Recommendation Rate by Age Group",
+       subtitle = "Label shows rate and sample size per age band",
+       x = "Age group", y = "Recommendation rate")
+p2
+ggsave("plot_02_age_distribution_life.png", p2, width = 9, height = 5)
+
+# -------------------------------------------------------------
+# 6. VISUAL 3 — Annual income distribution (capped) by gender
+# -------------------------------------------------------------
+p3 <- data %>%
+  ggplot(aes(x = Gender, y = AnnualIncome_capped, fill = Gender)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_continuous(labels = dollar_format()) +
+  scale_fill_manual(values = c("Male" = "#2C5F8A", "Female" = "#C0392B")) +
+  labs(title = "Annual Income Distribution by Gender",
+       subtitle = "Income capped at the 99.5th percentile (see cleaning notes)",
+       x = NULL, y = "Annual income") +
+  theme(legend.position = "none")
+p3
+ggsave("plot_03_income_by_gender.png", p3, width = 7, height = 5)
+
+# -------------------------------------------------------------
+# 7. VISUAL 4 — Recommendations over time (monthly)
+# -------------------------------------------------------------
+p4 <- data %>%
+  mutate(Month = floor_date(Date, "month")) %>%
+  count(Month) %>%
+  ggplot(aes(x = Month, y = n)) +
+  geom_line(colour = "#2C5F8A", linewidth = 1) +
+  geom_point(colour = "#2C5F8A") +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Monthly Recommendation Volume",
+       subtitle = "March 2022 - March 2023",
+       x = NULL, y = "Number of recommendations")
+p4
+ggsave("plot_04_monthly_volume.png", p4, width = 9, height = 5)
+
+# -------------------------------------------------------------
+# 8. VISUAL 5 — Recommendation rate by product across home states
+# -------------------------------------------------------------
+p5 <- data %>%
+  group_by(HomeState) %>%
+  summarise(Life = mean(Life), TPD = mean(TPD),
+            Trauma = mean(Trauma), IP = mean(IP)) %>%
+  pivot_longer(-HomeState, names_to = "Product", values_to = "Rate") %>%
+  ggplot(aes(x = HomeState, y = Rate, fill = Product)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Product Recommendation Rate by State",
+       x = NULL, y = "Recommendation rate", fill = "Product")
+p5
+ggsave("plot_05_rate_by_state.png", p5, width = 10, height = 5)
+
+# -------------------------------------------------------------
+# 9. VISUAL 6 — Commission structure type breakdown
+# -------------------------------------------------------------
+p6 <- data %>%
+  count(CommissionType) %>%
+  filter(!is.na(CommissionType)) %>%
+  ggplot(aes(x = fct_reorder(CommissionType, n), y = n)) +
+  geom_col(fill = "#2C5F8A") +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Commission Structure Type",
+       x = NULL, y = "Number of recommendations")
+p6
+ggsave("plot_06_commission_type.png", p6, width = 7, height = 5)
+
+# -------------------------------------------------------------
+# 10. VISUAL 7 — Adviser activity: how concentrated is volume?
+# -------------------------------------------------------------
+# Median adviser makes 10 recommendations; max is 2,715 -- highly skewed.
+# Relevant directly to the project goal (how to get to the top of advisers'
+# recommendation lists), since it shows recommendation volume is very
+# unevenly distributed across advisers.
+adviser_counts <- data %>% count(AdviserID, name = "n_recommendations")
+
+p7 <- adviser_counts %>%
+  ggplot(aes(x = n_recommendations)) +
+  geom_histogram(bins = 50, fill = "#2C5F8A") +
+  scale_x_log10(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Distribution of Recommendations per Adviser",
+       subtitle = "Log scale x-axis due to heavy right skew",
+       x = "Recommendations per adviser (log scale)", y = "Number of advisers")
+p7
+ggsave("plot_07_adviser_activity.png", p7, width = 8, height = 5)
+
+# -------------------------------------------------------------
+# 11. VISUAL 8 — Premium by premium frequency
+# -------------------------------------------------------------
+p8 <- data %>%
+  filter(PremiumFrequency %in% c("Monthly", "Yearly", "Annualised")) %>%
+  ggplot(aes(x = PremiumFrequency, y = AnnualisedPremium, fill = PremiumFrequency)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_continuous(labels = dollar_format(), limits = c(0, quantile(data$AnnualisedPremium, 0.95))) +
+  labs(title = "Annualised Premium by Payment Frequency",
+       subtitle = "Y-axis trimmed at the 95th percentile for readability",
+       x = NULL, y = "Annualised premium") +
+  theme(legend.position = "none")
+p8
+ggsave("plot_08_premium_by_frequency.png", p8, width = 8, height = 5)
+
+# -------------------------------------------------------------
+# 12. KEY TAKEAWAYS TABLE (for slides / video narration)
+# -------------------------------------------------------------
+cat("
+=== KEY DESCRIPTIVE FINDINGS ===
+")
+cat("Total cleaned records:", nrow(data), "\n")
+cat("Unique advisers:", n_distinct(data$AdviserID), "\n")
+cat("Date range:", as.character(min(data$Date)), "to", as.character(max(data$Date)), "\n")
+cat("Most recommended product: Life (", percent(mean(data$Life)), ")\n")
+cat("Least recommended (of the 4 focus products): Trauma (", percent(mean(data$Trauma)), ")\n")
+cat("Median recommendations per adviser:", median(adviser_counts$n_recommendations),
+    "| Max:", max(adviser_counts$n_recommendations), "\n")
