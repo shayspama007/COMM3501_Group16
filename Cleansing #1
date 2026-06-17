@@ -1,0 +1,301 @@
+# =============================================================
+# COMM3501 A3 Group Project — Milestone 2: Data Cleaning
+# NEOS Financial Adviser Recommendation Dataset
+# =============================================================
+
+library(tidyverse)
+library(readxl)
+library(lubridate)
+
+# -------------------------------------------------------------
+# 1. LOAD DATA
+# -------------------------------------------------------------
+raw <- read_excel("A3_Dataset_2023.xlsx", sheet = "A3_Dataset_2023")
+
+glimpse(raw)
+nrow(raw); ncol(raw)
+
+# -------------------------------------------------------------
+# 2. DROP COLUMNS WITH NO USABLE INFORMATION
+# -------------------------------------------------------------
+# ExternalRef is 100% empty across all 165,000 rows -> drop entirely.
+# Alternative is ~81% missing -> not usable as a feature; drop but note
+# in the report that it was almost always blank.
+data <- raw %>%
+  select(-ExternalRef, -Alternative)
+
+# -------------------------------------------------------------
+# 3. DATE / TIME
+# -------------------------------------------------------------
+# Date already parses as a proper date. Time is stored as text/time-of-day;
+# convert to a numeric "hour of day" feature, which is more useful for
+# modelling than a raw time object.
+data <- data %>%
+  mutate(
+    Date = as_date(Date),
+    Time = hms::as_hms(Time),
+    Hour = hour(Time)
+  )
+
+# Sanity check on the date range (should be ~Mar 2022 - Mar 2023)
+range(data$Date, na.rm = TRUE)
+
+# -------------------------------------------------------------
+# 4. YES/NO FLAG COLUMNS -> LOGICAL
+# -------------------------------------------------------------
+# These columns are clean Yes/No text with very low missingness (<0.05% each).
+# Convert to TRUE/FALSE. Rows with NA in any of these are dropped later in
+# one combined step (see Section 8) rather than column-by-column, to avoid
+# inconsistent row counts across columns.
+yes_no_cols <- c("Life", "TPD", "Trauma", "IP", "BE", "Severity",
+                 "Super", "RolloverTaxRebate", "SelfEmployed")
+
+data <- data %>%
+  mutate(across(all_of(yes_no_cols), ~ case_when(
+    . == "Yes" ~ TRUE,
+    . == "No"  ~ FALSE,
+    TRUE       ~ NA
+  )))
+
+# -------------------------------------------------------------
+# 5. COVER AMOUNT vs RECOMMENDATION FLAG CONSISTENCY
+# -------------------------------------------------------------
+# Verified: when a product flag is "No", its cover amount is essentially
+# always 0 (only 24 exceptions, all in Trauma, which co-occur with a TPD
+# recommendation -- likely a linked/accelerated benefit rather than an error).
+# When a product flag is "Yes", a small number of rows (1 Life, 45 TPD,
+# 23 Trauma, 17 IP) have a $0 cover amount, which doesn't represent a
+# meaningful recommendation. We recode the flag to FALSE in these cases,
+# since a $0 cover amount cannot be considered an active recommendation.
+data <- data %>%
+  mutate(
+    Life    = if_else(Life    & LifeCoverAmount    == 0, FALSE, Life),
+    TPD     = if_else(TPD     & TPDCoverAmount     == 0, FALSE, TPD),
+    Trauma  = if_else(Trauma  & TraumaCoverAmount  == 0, FALSE, Trauma),
+    IP      = if_else(IP      & IPCoverAmount      == 0, FALSE, IP)
+  )
+
+# The 24 Trauma=No-but-nonzero-amount rows are left as is (flag trusted),
+# documented as a known data quirk rather than altered.
+
+# -------------------------------------------------------------
+# 6. ANNUAL INCOME — SENTINELS, ZEROS, AND OUTLIERS
+# -------------------------------------------------------------
+# -1 appears 73 times and is not a plausible income -> treat as missing.
+# 0 appears ~10,651 times; this is kept as a valid value (e.g. not
+# currently earning) rather than recoded, since it's plausible and far
+# more common than -1.
+# A small but extreme outlier tail exists (480 rows > $1M, max = $100M).
+# We cap (winsorise) income at the 99.5th percentile rather than deleting
+# these rows, to avoid losing the rest of each record while preventing
+# extreme leverage in any regression model. The original value is kept
+# in AnnualIncome_raw for transparency.
+data <- data %>%
+  mutate(
+    AnnualIncome_raw = AnnualIncome,
+    AnnualIncome = na_if(AnnualIncome, -1)
+  )
+
+income_cap <- quantile(data$AnnualIncome, 0.995, na.rm = TRUE)
+
+data <- data %>%
+  mutate(
+    AnnualIncome_capped = if_else(
+      !is.na(AnnualIncome) & AnnualIncome > income_cap,
+      income_cap,
+      AnnualIncome
+    )
+  )
+
+# income_cap value -- report this number in the milestone write-up
+income_cap
+
+# -------------------------------------------------------------
+# 7. COMMISSION STRUCTURE — FEATURE ENGINEERING
+# -------------------------------------------------------------
+# CommissionStructure has 191 distinct raw values: typos ("H4ybrid",
+# "L2evel"), inconsistent spacing, a mix of structures (Hybrid / Upfront /
+# Level / Nil), embedded percentages, and a separate "premium discount"
+# qualifier. We extract three clean fields:
+#   - CommissionType: the underlying structure (Hybrid / Upfront / Level / Nil / Other)
+#   - CommissionPct1, CommissionPct2: the first and second commission
+#     percentages found in the label (NA if absent)
+#   - PremDiscPct: the premium discount percentage, when present
+
+data <- data %>%
+  mutate(
+    cs_clean = CommissionStructure %>%
+      str_replace_all("H4ybrid", "Hybrid") %>%
+      str_replace_all("L2evel", "Level") %>%
+      str_squish(),
+    
+    CommissionType = case_when(
+      is.na(cs_clean)                       ~ NA_character_,
+      str_detect(cs_clean, regex("hybrid", ignore_case = TRUE)) ~ "Hybrid",
+      str_detect(cs_clean, regex("upfront", ignore_case = TRUE)) ~ "Upfront",
+      str_detect(cs_clean, regex("level", ignore_case = TRUE))  ~ "Level",
+      str_detect(cs_clean, regex("^nil$", ignore_case = TRUE))  ~ "Nil",
+      TRUE ~ "Other"
+    ),
+    
+    # Pull all percentage numbers out of the label, e.g. "66%" "22%" "27.5%"
+    pct_list = str_extract_all(cs_clean, "[0-9]+\\.?[0-9]*%"),
+    CommissionPct1 = map_chr(pct_list, ~ if (length(.x) >= 1) .x[1] else NA_character_) %>%
+      str_remove("%") %>% as.numeric(),
+    CommissionPct2 = map_chr(pct_list, ~ if (length(.x) >= 2) .x[2] else NA_character_) %>%
+      str_remove("%") %>% as.numeric(),
+    
+    # Premium discount percentage, e.g. "0% prem disc" / "27.5% prem disc"
+    PremDiscPct = str_match(cs_clean, "([0-9]+\\.?[0-9]*)%\\s*prem\\s*disc")[, 2] %>%
+      as.numeric()
+  ) %>%
+  select(-cs_clean, -pct_list)
+
+# Check the resulting CommissionType breakdown
+count(data, CommissionType, sort = TRUE)
+
+# -------------------------------------------------------------
+# 8. CATEGORICAL FIELDS -> FACTORS
+# -------------------------------------------------------------
+# Underwriter, Package, HomeState, Gender, SmokerStatus, PremiumFrequency
+# were checked and found genuinely clean (no casing/typo inconsistencies).
+# Convert to factors for modelling.
+factor_cols <- c("Underwriter", "Package", "HomeState", "Gender",
+                 "SmokerStatus", "PremiumFrequency", "CommissionType")
+
+data <- data %>%
+  mutate(across(all_of(factor_cols), as.factor))
+
+# Underwriter has a long tail of very small super funds (some with only
+# 1-2 rows). Bucket anything below 50 occurrences into "Other" to avoid
+# unstable categories in modelling, while keeping the named version
+# (Underwriter) for descriptive reporting.
+underwriter_counts <- data %>% count(Underwriter)
+rare_underwriters <- underwriter_counts %>% filter(n < 50) %>% pull(Underwriter)
+
+data <- data %>%
+  mutate(Underwriter_grouped = if_else(
+    Underwriter %in% rare_underwriters, "Other", as.character(Underwriter)
+  ) %>% as.factor())
+
+# -------------------------------------------------------------
+# 9. OCCUPATION — HIGH CARDINALITY
+# -------------------------------------------------------------
+# Occupation has 807 unique values, mixing structured risk codes (e.g.
+# "1A - White Collar Professional...") with freeform text. We extract the
+# leading risk-class code where present (e.g. "1A", "2B", "3A"); rows
+# without a leading code are bucketed as "Uncoded".
+data <- data %>%
+  mutate(
+    OccupationCode = str_extract(Occupation, "^[0-9][A-Z]"),
+    OccupationCode = if_else(is.na(OccupationCode), "Uncoded", OccupationCode)
+  )
+
+count(data, OccupationCode, sort = TRUE)
+
+# -------------------------------------------------------------
+# 10. PREMIUM FIELDS — KNOWN INCONSISTENCY (DOCUMENTED, NOT "FIXED")
+# -------------------------------------------------------------
+# Investigated: Premium != InsideSuperPremium + OutsideSuperPremium for
+# ~24% of rows. Ruled out a simple frequency-conversion explanation (the
+# mismatch ratio is continuous, not a clean x12/x4/x2 multiple in the
+# vast majority of cases). This looks like a genuine inconsistency in the
+# source system (e.g. fees/rebates baked into one figure but not the
+# other) rather than something we can algorithmically correct.
+# Decision: treat Premium and AnnualisedPremium as the authoritative
+# premium figures (they cross-validate cleanly against PremiumFrequency),
+# and keep InsideSuperPremium/OutsideSuperPremium only as a rough split
+# for descriptive purposes, with this caveat noted in the report.
+
+# -------------------------------------------------------------
+# 11. REMAINING MISSING DATA — DELETION vs IMPUTATION, JUSTIFIED
+# -------------------------------------------------------------
+# Reference: Yadav & Roychoudhury (2018), "Handling missing values: A
+# study of popular imputation packages in R", Knowledge-Based Systems.
+# This is the assignment's recommended reading (resource #5) and compares
+# VIM, MICE, MissForest, and HMISC for missing value imputation.
+#
+# Why we do NOT use any of these packages for the bulk of our missing
+# data:
+#   - The paper tested datasets with 10-40% missing values injected
+#     uniformly across all variables. Our missingness is nowhere near
+#     that severe: every affected column here has under 0.1% missing
+#     (vs. their minimum tested scenario of 10%).
+#   - The paper found that imputation systematically *decreases* the
+#     variance of imputed variables relative to the original data, with
+#     the decrease growing roughly linearly as missing % rises. At our
+#     missingness levels the imputation packages add complexity and
+#     variance distortion for a problem deletion solves with effectively
+#     no cost to sample size.
+#   - Practically: VIM failed outright on datasets above ~20,000 rows in
+#     their tests, and our dataset (165,000 rows) is larger than every
+#     scenario they successfully tested (max 100,000). Even HMISC, their
+#     fastest and most scalable package, is unnecessary machinery here
+#     given how little data is actually missing.
+#
+# Decision: listwise (complete-case) deletion for the small number of
+# rows with missing values in the core Yes/No flags and key categorical
+# fields below. Each affected column has <0.1% missingness, so this
+# removes a negligible fraction of the sample while keeping the cleaning
+# pipeline simple and auditable -- consistent with Yadav & Roychoudhury's
+# own observation that imputation is most justified when missingness is
+# substantial and every remaining record is precious; neither applies here.
+core_cols <- c(yes_no_cols, "AgeNext", "Gender", "SmokerStatus", "HomeState",
+               "Occupation", "PremiumFrequency", "AdviserID")
+
+n_before <- nrow(data)
+data <- data %>% drop_na(all_of(core_cols))
+n_after <- nrow(data)
+
+cat("Rows dropped due to missing core fields:", n_before - n_after,
+    "(", round((n_before - n_after) / n_before * 100, 3), "% )\n")
+
+# -------------------------------------------------------------
+# 11b. AnnualIncome — THE ONE BORDERLINE CASE FOR IMPUTATION
+# -------------------------------------------------------------
+# AnnualIncome is the one numeric field where we removed real values
+# (the -1 sentinel, recoded to NA in Section 6) rather than just having
+# pre-existing sparse missingness, and it's a variable likely to matter
+# for modelling adviser recommendation behaviour. We still default to
+# deletion below, but document HMISC as the justified alternative if a
+# group member wants to preserve those 73 rows instead of dropping them.
+#
+# Per Yadav & Roychoudhury, HMISC was the fastest package in nearly every
+# scenario tested and remained usable at the largest dataset sizes they
+# tried, unlike VIM (which failed above ~20,000 rows). It uses additive
+# regression / predictive mean matching, which is well suited to a
+# right-skewed numeric variable like income. If you choose to impute
+# rather than delete, install.packages("Hmisc") and use:
+#
+#   library(Hmisc)
+#   imputed_income <- aregImpute(~ AnnualIncome + AgeNext + Gender +
+#                                   Occupation + HomeState,
+#                                 data = data, n.impute = 5)
+#
+# We do not run this by default: with only 73 affected rows out of
+# 165,000 (<0.05%), the practical difference between deleting and
+# imputing is immaterial, and deletion keeps the pipeline simpler to
+# audit and explain in the milestone video.
+data <- data %>% drop_na(AnnualIncome)
+
+# -------------------------------------------------------------
+# 12. ID COLUMNS — KEEP AS IDENTIFIERS, NOT NUMERIC FEATURES
+# -------------------------------------------------------------
+data <- data %>%
+  mutate(
+    RecommendationId = as.character(RecommendationId),
+    RequestId        = as.character(RequestId),
+    AdviserID        = as.character(AdviserID)
+  )
+
+# -------------------------------------------------------------
+# 13. FINAL CHECKS
+# -------------------------------------------------------------
+glimpse(data)
+colSums(is.na(data)) %>% sort(decreasing = TRUE) %>% head(10)
+
+# -------------------------------------------------------------
+# 14. SAVE CLEANED DATA
+# -------------------------------------------------------------
+write_csv(data, "A3_Dataset_2023_cleaned.csv")
+
